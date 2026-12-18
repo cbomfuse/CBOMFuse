@@ -1,0 +1,1389 @@
+% =====================================================================================
+% CBOMFuse: Measuring and Fusing Disagreeing Cryptography Bills of Materials
+% IEEE conference two-column format (IEEEtran.cls); compiles with pdfLaTeX, no external files needed.
+% =====================================================================================
+\documentclass[conference]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage[table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc,matrix}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=*,topsep=2pt}
+\usepackage[hyphens]{url}
+\usepackage{microtype}
+\usepackage{balance}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\repo}[1]{\textsf{#1}}
+\DeclareUrlCommand\cid{\urlstyle{tt}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\doi}[1]{doi:~\href{https://doi.org/\detokenize{#1}}{\detokenize{#1}}}
+\newcommand{\gl}{\guillemotleft}
+\newcommand{\gr}{\guillemotright}
+\newcommand{\rc}[2]{\cellcolor{teal!#1}#2}
+
+\begin{document}
+
+\title{CBOMFuse: Measuring and Fusing Disagreeing Cryptography Bills of Materials for Post-Quantum Migration}
+\author{\IEEEauthorblockN{Amin Jafarpour}
+\IEEEauthorblockA{School of Computing Science, Simon Fraser University\\
+Burnaby, BC, Canada}}
+
+\maketitle
+
+\begin{abstract}
+Post-quantum migration begins with an inventory of the cryptography a system uses, and
+Cryptography Bills of Materials (CBOMs) are becoming its format, yet open-source CBOM generators
+report different assets at different granularity and with contradictory attributes. Three 2026
+studies frame this problem; we identify what they leave open: exact
+multi-language ground truth, reusable measurements of generator reliability, and deterministic,
+explainable fusion of generator outputs. CBOMFuse closes these gaps with three
+components: \repo{baseline}, a corpus of one cryptographic program in five languages
+plus 29 artifact files with 508 assets at 1{,}264 exact locations; \repo{orch}, an orchestrator that
+benchmarks versioned generators per category and derives Bayesian reliability priors; and
+\repo{2CBOM}, a canonical CBOM model realized as a rule-based expert system that merges CBOMs
+independently of input order, settles conflicts with provenance and assesses PQC readiness. With
+seven current generators, a local LLM among them, the best tool recalls 64.4\,\% of the assets and
+all tools together 75.6\,\%. Fusion recalls 76.2\,\%, more than all tools together, with far
+more complete attributes (83.2\,\% against 68.9\,\% for concatenated outputs), and is
+byte-identical under every input order tested. Recall stays below 80\,\%: no generator reports
+24\,\% of the assets, mostly key material produced at run time.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Cryptography Bill of Materials, Post-quantum migration, Cryptographic inventory, Ground truth,
+Data fusion
+\end{IEEEkeywords}
+
+% =====================================================================================
+\section{Introduction}\label{sec:intro}
+% =====================================================================================
+A cryptographically relevant quantum computer would break the public-key algorithms that protect
+most of today's communication and software. Migrating an organization to post-quantum cryptography
+(PQC) takes years, and its first obstacle is not the new algorithms but finding the old
+ones~\cite{joseph2022}. NIST's transition report, finalized in October 2026, deprecates all approved
+quantum-vulnerable signature and key-establishment algorithms after 2030, whatever their security
+strength, and disallows them after 2035; it names cryptographic inventories as the starting point
+of migration~\cite{moody2026}. Such an inventory has to state which algorithms, keys, certificates and
+protocols a system uses, where it uses them and with which parameters. Cryptography Bills of
+Materials (CBOMs), which CycloneDX has expressed with first-class cryptographic objects since
+version~1.6, are becoming the machine-readable format for it~\cite{bogli2026}.
+
+Several open-source tools generate CBOMs, but each observes a different part of a system and
+describes it in its own way. For the same call site, one generator reports \texttt{AES-128-GCM},
+another \texttt{AES} and a third nothing; key sizes, modes and security levels appear in some
+outputs and contradict each other across them. Concatenating the outputs duplicates assets and
+keeps every contradiction, while trusting a single tool leaves large blind spots. An organization
+that wants one inventory it can act on therefore has to answer three questions: what is actually
+there, which tool can be believed about what, and how the reports are to be combined.
+
+Three 2026 studies examine this situation: Bögli et al.\ orchestrate generators and find that
+their outputs barely overlap~\cite{bogli2026}; Olewinski et al.\ benchmark open-source discovery
+tools and conclude that only orchestrated tools behind a normalization layer can support a PQC
+readiness assessment~\cite{olewinski2027}; Näther and Hirsch build a classification-driven scanner
+whose measured accuracy depends strongly on how assets are counted~\cite{nather2026}. They agree
+that outputs must be combined, yet none combines them, decides which tool is right when tools
+disagree, or checks a combined inventory against ground truth.
+
+This paper presents CBOMFuse, an open-source toolchain\footnote{Repositories \texttt{baseline},
+\texttt{orch} and \texttt{2cbom} at \url{https://github.com/cbomfuse} (Apache-2.0), described at
+commits \texttt{d5801c9}, \texttt{d5a9be1} (scoring model~1.1) and \texttt{1a99d76} (2CBOM~1.0).}
+that answers the three questions with one component each. \repo{baseline} is an exact ground truth:
+one cryptographic program written in five languages, plus a directory of certificate, key and
+configuration files, in which every occurrence of every asset is known. \repo{orch} measures every
+generator against that ground truth and turns the measurements into reliability priors per asset
+category, attribute and tool version. \repo{2CBOM} fuses generator outputs into one canonical
+inventory with a rule-based expert system that records why each value won and consults the priors
+when tools disagree. Because the fused inventory is scored by the same evaluator as the tools, the
+toolchain can also tell whether fusion helps. We contribute:
+\begin{enumerate}[leftmargin=*,label=\arabic*)]
+\item a critical examination of the three studies and of six gaps they leave open
+  (Section~\ref{sec:related});
+\item the design and rationale of CBOMFuse's three components, illustrated with one asset followed
+  from the ground truth through measurement into the fused inventory (Section~\ref{sec:design});
+\item an evaluation with seven current generators, a local LLM among them, that scores each tool,
+  their concatenation and the fused inventory with one evaluator (Section~\ref{sec:eval}); and
+\item an analysis of why fused recall stays below 80\,\% and of the approach's other
+  limitations (Section~\ref{sec:limits}).
+\end{enumerate}
+Section~\ref{sec:conclusion} concludes.
+
+% =====================================================================================
+\section{Three Views of the CBOM Problem}\label{sec:related}
+% =====================================================================================
+The three studies approach the problem from different directions: BF-CBOM builds an orchestration
+framework, Olewinski et al.\ survey and benchmark discovery tools, and Näther and Hirsch build a
+single classification-driven scanner. We examine each study and what it implies for fusing CBOMs,
+then distil the gaps they leave open.
+
+\subsection{BF-CBOM: Orchestrating Generators to Expose Disagreement}\label{sec:bfcbom}
+Bögli, Spieler and Kehrer present BF-CBOM, a framework that runs several CBOM generators on the
+same code repositories and compares their outputs in one analysis layer~\cite{bogli2026}. A central
+coordinator, deployed with Docker Compose, uses Redis as result store and publish--subscribe bus.
+Each generator runs in its own container, called a worker, behind a narrow messaging interface, so
+tools with heavy or conflicting toolchains coexist. The prototype integrates CBOMkit (v2.1.10),
+cdxgen, CryptobomForge (v1.1.0, which turns CodeQL SARIF results into a CBOM) and a zero-shot worker
+that asks the DeepSeek language model for a CBOM. Because textual diffs of the JSON outputs produced
+mostly noise, the authors treat comparison as $n$-way matching of components, solved heuristically
+by the clustering matcher RaQuN over MiniLM-v2 embeddings of selected fields.
+
+First experiments show runtimes from seconds to minutes, tools that fail on some repositories, and
+outputs that rarely overlap: almost no components match lexically, although embedding-based
+matching finds meaningful correspondences. BF-CBOM is positioned as an instrument for surfacing
+discrepancies, not resolving them; ground-truth datasets are left to future work.
+
+\emph{Implications for fusion.} CBOMFuse adopts the worker abstraction as one declarative
+specification per generator, but three properties needed for fusion are missing. Without ground
+truth the framework can show that tools disagree but not which tool is right. Embedding similarity
+is approximate and depends on a language model: two components may be paired because their text is
+alike rather than because they denote the same asset, and the pairing carries no explanation an
+auditor could verify. Finally, matching stops at correspondence; nothing decides which attribute
+value survives when matched components disagree. The field also moves fast: BF-CBOM uses four
+CBOM generator tools. While half of the twenty open-source tools in Olewinski et al.\ catalogue output
+standard CBOMs~\cite{olewinski2027}; measurements must therefore be cheap to repeat.
+
+\subsection{An Empirical Analysis of Open-Source Discovery Tools}\label{sec:olewinski}
+Olewinski, Sandler and Ebinger ask whether open-source cryptographic asset discovery and
+inventorization (CADI) tools can support a PQC readiness assessment~\cite{olewinski2027}. A
+systematic search in early 2026 yields a matrix of 49 tools (27 commercial, 20 open-source, 2
+unlicensed) rated on eight dimensions such as inventorization method and CBOM support. Open-source
+tools lead commercial ones in static analysis (+13.0 percentage points) and CBOM output (+9.3\,pp)
+but trail them in passive network discovery ($-51.7$\,pp), agent-based collection ($-25.7$\,pp) and
+dynamic analysis ($-14.8$\,pp). No open-source tool covers all three discovery domains (code,
+systems, network); 26\,\% of commercial tools do.
+
+The authors then benchmark selected tools against manually documented ground truths. In source
+code, a Python file, an OpenSSL configuration and an nginx configuration contain 30 assets; only
+three of seven tools report anything: CryptoScan finds 13, CBOMkit-theia 4 and CBOMkit-hyperion 3
+(plus one false positive). On an nginx host offering the hybrid group X25519MLKEM768,
+cbom-generator fully detects 3 of 7 assets, misses the hybrid group and gives an evidence location
+for only 18 of its 71 components, some pointing to files that do not contain the asset. On the
+network, Zeek with the zeek-pqc package distinguishes all three handshake scenarios but writes logs
+rather than a CBOM. The same Ed25519 usage becomes a full algorithm component in one tool's CBOM
+and an evidence entry of a generic elliptic-curve component in another, yet both are valid
+CycloneDX. The authors conclude that the shortfall is not a lack of tools but of standardized
+orchestration, and recommend a normalization layer over heterogeneous tools, with conformance
+profiles (minimum attributes per asset type), evidence traceability and PQC classification of every
+asset.
+
+\emph{Implications for fusion.} The study supplies the empirical case for fusion and a precise
+list of requirements, but does not build what it recommends. Its ground truths are small (30, 7 and
+3 items) and scored by hand without a mechanical matching rule, a single reviewer classified the
+tool matrix, and the measurements describe one set of tool versions; the authors caution against
+generalizing. A reusable instrument needs exact ground truth, a matching rule for partial
+identities, and cheap re-measurement.
+
+\begin{table*}[t]
+\centering
+\caption{The three studies side by side, read from the perspective of CBOM fusion.}\label{tab:papers}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.45cm}LLL@{}}
+\toprule
+ & \textbf{BF-CBOM}~\cite{bogli2026} & \textbf{Olewinski et al.}~\cite{olewinski2027} & \textbf{Näther \& Hirsch}~\cite{nather2026}\\
+\midrule
+Goal & Run generators, surface disagreement & Can OSS CADI tools support PQC readiness? & Discover and assess assets with one rule-driven scanner\\
+Tools & CBOMkit, cdxgen, CryptobomForge, LLM & 49 catalogued; 9 benchmarked in 3 domains & Crypsy; CBOMkit-hyperion as baseline\\
+Ground truth & None (future work) & 30 + 7 + 3 hand-labelled items & Cryben: 197 occurrences; partial real-world list\\
+Merging & $n$-way matching on embeddings; conflicts unresolved & Diagnosed; normalization layer recommended & Normalized inside one scanner\\
+PQC view & None & Only one tool enriches assets & Shor-vulnerable candidates listed\\
+Main gap & No correctness signal; unexplained pairing & Small samples; recommendations not built & Single-tool scope; scores depend on counting\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Hidden Ciphers: Classification-Driven Static Discovery}\label{sec:nather}
+Näther and Hirsch take the single-scanner route~\cite{nather2026} and build four connected
+artifacts. A classification separates statically discoverable assets by the role of their content:
+\emph{material} (keys, seeds, tokens), \emph{artifacts} (certificates, keystores and other
+parseable structures) and \emph{invocations} (API calls, configuration directives, dependency
+declarations); a PEM file is an artifact when it holds a certificate and material when it holds a
+private key. Assessment is an orthogonal dimension that relates assets to weaknesses (CWE) or
+vulnerabilities (CVE). The rule repository Crypistry holds 214 rules (148 for discovery, 66 for
+assessment) kept apart from scanner code; the scanner Crypsy applies them in four phases (rule
+loading, discovery, assessment, CycloneDX~1.7 export) and normalizes every finding into one
+internal component type. The synthetic benchmark Cryben covers Go, Ruby and nginx configuration.
+
+On Cryben's 197 ground-truth occurrences Crypsy achieves $F_1 = 0.75$ (precision 0.87, recall
+0.66). Excluding 43 differences the authors attribute to counting by design raises recall to 0.84,
+and at component granularity only 2 of 48 components are missed ($F_1 = 0.95$). On Go code it
+outperforms CBOMkit-hyperion v1.6.1 ($F_1$ 0.92 versus 0.66). On ten deployed services (57{,}610
+files) it reports 370 components in under six minutes, including 52 PQC migration candidates; a
+manual review found no incorrect detections, but recall is measured only against a partial,
+manually compiled reference, and without data-flow analysis only about 0.3 of the weakness
+annotations are actionable.
+
+\emph{Implications for fusion.} CBOMFuse shares the separation of rules from engine, and the
+role-based taxonomy is a precise vocabulary for asset kinds. Two findings matter for fusion. The
+gap between occurrence-level ($F_1$ 0.75) and component-level ($F_1$ 0.95) results for the same
+output shows that a score means little without its counting model, so a multi-tool comparison must
+fix its matching unit explicitly. And normalization happens inside one scanner: it makes Crypsy's
+own inventory consistent but cannot reconcile it with other generators' outputs, which the other
+two studies show to be unavoidable when coverage must span languages and domains. The evaluation
+covers only Go, Ruby and nginx, and PQC relevance is a list of Shor-vulnerable candidates, not a
+classification against a migration policy.
+
+\subsection{Synthesis: The Gap Between Comparison and Inventory}\label{sec:gaps}
+Table~\ref{tab:papers} contrasts the studies. They agree on the diagnosis (CBOM outputs are
+incomplete, inconsistent and cannot be merged without normalization) and each contributes part of a
+remedy: an orchestration architecture~\cite{bogli2026}, requirements derived from
+measurement~\cite{olewinski2027}, and a knowledge-as-rules design with a precise asset
+taxonomy~\cite{nather2026}. None provides the step in between: turning several disagreeing CBOMs
+into one inventory whose content can be checked. We identify six gaps.
+
+\begin{description}[style=unboxed,leftmargin=0pt,itemsep=1.5pt]
+\item[G1 Exact ground truth.] BF-CBOM has none, Olewinski et al.\ label forty items by hand, and
+  Cryben spans two languages with counting choices that move $F_1$ by 0.2. Fusion needs every
+  occurrence of every asset known exactly, across languages and asset kinds, and a mechanical
+  matching rule. \emph{Addressed by} \repo{baseline}.
+\item[G2 Reusable, versioned reliability.] Each study measures tools once. Settling a
+  conflict requires knowing which tool is more reliable for this asset kind and attribute, in
+  the release at hand, and how certain that is. \emph{Addressed by} \repo{orch}.
+\item[G3 Computed identity.] Similarity matching~\cite{bogli2026} and per-scanner
+  normalization~\cite{nather2026} give no deterministic identity across tools.
+  \emph{Addressed by} \repo{2CBOM}'s canonical identity.
+\item[G4 Explainable settlement.] When components disagree, one value must win, for a
+  recorded reason. \emph{Addressed by} \repo{2CBOM}'s settlement, informed by \repo{orch}.
+\item[G5 Policy-level assessment and conformance.] Olewinski et al.\ ask for conformance profiles
+  and PQC classification; Crypsy lists candidates. A fused inventory should be classified against a
+  migration policy and checked against stated minimums. \emph{Addressed by} \repo{2CBOM}.
+\item[G6 Evaluation of the ensemble.] No study tests whether a fused inventory beats its
+  inputs. \emph{Addressed by} scoring fusions with \repo{orch}'s evaluator.
+\end{description}
+
+\noindent The next section shows how CBOMFuse closes these gaps, one component at a time.
+
+% =====================================================================================
+\section{CBOMFuse: Design and Rationale}\label{sec:design}
+% =====================================================================================
+CBOMFuse consists of three open-source repositories that act as truth, measurement and fusion
+(Fig.~\ref{fig:arch}). \repo{baseline} is consumed by \repo{orch}, which runs the generators on it,
+scores them and exports reliability priors; \repo{2CBOM} merges any set of CBOMs and, when tools
+disagree, asks those priors which tool to believe. The fused result is scored by the same evaluator
+as the tools, which closes the loop. Five principles follow from the gaps. \textbf{(P1)}~Measure
+before merging: trust in a generator is measured per category, attribute and release, not set by
+hand. \textbf{(P2)}~Compute identity: a deterministic grammar gives every spelling of an asset one
+identifier. \textbf{(P3)}~Knowledge is data: catalogue, lexicon, policies, tool profiles and rules
+are declarative and versioned. \textbf{(P4)}~Unknown is never upgraded to safe: what cannot be
+identified or assessed stays visible as a finding. \textbf{(P5)}~Provenance by default and one
+scorer: every value keeps its origin, and tools, their concatenation and the fusion share one
+evaluator.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  st/.style={draw=black!45, rounded corners=1pt, fill=white, text width=32.6mm, align=left,
+             inner sep=1.5pt, minimum height=4mm,
+             execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000}},
+  hd/.style={font=\sffamily\small\bfseries, align=center, inner sep=1pt},
+  sub/.style={font=\sffamily\scriptsize, align=center, inner sep=0.5pt, text=black!70},
+  box/.style={draw=#1!70!black, rounded corners=3pt, fill=#1!7, inner sep=1.8pt, line width=0.6pt},
+  ar/.style={-{Latex[length=1.5mm,width=1.2mm]}, line width=0.6pt, draw=black!75},
+  lab/.style={font=\sffamily\tiny, align=center, fill=white, inner sep=0.6pt}]
+% ---------------- baseline
+\node[hd] (bh) at (0,0) {baseline};
+\node[sub, below=0pt of bh] (bs) {truth (G1)};
+\node[st, below=0.8mm of bs] (b1) {templates mark every crypto span \guillemotleft role asset\,|\,code\guillemotright};
+\node[st, below=0.6mm of b1] (b2) {strip markers $\rightarrow$ one program in 5 languages};
+\node[st, below=0.6mm of b2] (b3) {positions on stripped text $\rightarrow$ ledger, reference CBOM};
+\node[st, below=0.6mm of b3] (b4) {Artifacts: 29 generated files, truth by parsing};
+\node[st, below=0.6mm of b4] (b5) {verify: identical output, test vectors};
+% ---------------- orch
+\node[hd] (oh) at (4.3,0) {orch};
+\node[sub, below=0pt of oh] (os) {measurement (G2, G6)};
+\node[st, below=0.8mm of os] (o1) {resolve, install, pin releases; run on case copies};
+\node[st, below=0.6mm of o1] (o2) {normalize CBOMs $\rightarrow$ descriptors};
+\node[st, below=0.6mm of o2] (o3) {match: identity, $\pm$1 line, lexical false positives};
+\node[st, below=0.6mm of o3] (o4) {score any category; reconcile($A$,\,$B$)};
+\node[st, below=0.6mm of o4] (o5) {export scorecard, priors, tool profiles};
+% ---------------- 2cbom
+\node[hd] (ch) at (8.6,0) {2CBOM};
+\node[sub, below=0pt of ch] (cs) {fusion (G3--G5)};
+\node[st, below=0.8mm of cs] (c1) {900 normalize: canonical identity of every input asset};
+\node[st, below=0.6mm of c1] (c2) {850--775 resolve: subsumption, provenance};
+\node[st, below=0.6mm of c2] (c3) {700 closure; 600 enrich from knowledge base};
+\node[st, below=0.6mm of c3] (c4) {500 settle: KB $>$ derived $>$ benchmark $>$ trust};
+\node[st, below=0.6mm of c4] (c5) {400 assess; 300 check; seal (JCS, SHA-256)};
+\begin{scope}[on background layer]
+  \node[box=teal, fit=(bh)(b1)(b5)] (B) {};
+  \node[box=blue, fit=(oh)(o1)(o5)] (O) {};
+  \node[box=violet, fit=(ch)(c1)(c5)] (C) {};
+\end{scope}
+\node[draw=black!60, rounded corners=2pt, fill=yellow!12, font=\sffamily\scriptsize, align=center,
+      inner sep=1.8pt, text width=76mm] (G) at ($(O.north)!0.5!(C.north)+(0,7mm)$)
+  {CBOM generators: CBOMkit, cdxgen, cryptobom-forge, CBOMkit-theia, CryptoScan, CBOM-Lens,
+   a local LLM};
+\draw[ar] (G.south -| O.north) -- node[lab, right=0.5pt, fill=none]{benchmark runs} (O.north);
+\draw[ar] (G.south -| C.north) -- node[lab, right=0.5pt, fill=none]{production CBOMs} (C.north);
+\draw[ar] (B.east |- b3.east) -- node[lab, above=0.6pt]{truth} (O.west |- b3.east);
+\draw[ar] (O.east |- o4.east) -- node[lab, above=0.6pt]{priors} (C.west |- o4.east);
+\draw[ar, dashed] (C.south) -- ++(0,-2.5mm) -| node[lab, pos=0.25, below=0.4pt, fill=none]{fused
+  CBOM scored by the same evaluator (\texttt{twocbom evaluate})} (O.south);
+\end{tikzpicture}
+\caption{CBOMFuse: \repo{baseline} supplies exact ground truth, \repo{orch} measures generators
+against it and derives reliability priors, and \repo{2CBOM} fuses any CBOMs, consulting the priors
+when tools disagree; the fused result is scored like the tools.}\label{fig:arch}
+\end{figure*}
+
+\emph{Terminology.} Table~\ref{tab:terms} defines the terms the rest of the paper uses. In short,
+the ground truth lists \emph{assets} and their \emph{occurrences}; a generator reports
+\emph{detections}, which \repo{orch} matches to assets; \repo{2CBOM} turns detections into
+canonical assets whose attribute values it \emph{settles} from candidates that carry their
+provenance.
+
+\begin{table}[t]
+\centering
+\caption{Terms used in this paper.}\label{tab:terms}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{1.65cm}L@{}}
+\toprule
+Term & Meaning\\
+\midrule
+Asset & An algorithm, item of key material, certificate, protocol or crypto library a system uses\\
+Occurrence & One place an asset appears: a source span (file, line, column, offset) or an object in a file\\
+Non-asset mention & Text that names an algorithm without using it, e.g.\ a comment or an identifier\\
+Implicit asset & An asset used without a source location of its own, e.g.\ MGF1 inside RSA-OAEP\\
+Detection & One component of a generator's CBOM: name, attributes, reported locations\\
+Descriptor & An algorithm as six identity slots: family, parameter set, mode, padding, curve, hash\\
+Identity score & Share of an asset's identity slots a detection gets right (Table~\ref{tab:orch})\\
+Category & A set of facet values (language, asset type, subtype, family, \ldots) to score over\\
+Prior & A tool's measured reliability for an attribute in a category, with its support\\
+Canonical identifier & 2CBOM's unique name for an asset, e.g.\ \cid{2cbom:alg:aes-128-gcm}\\
+Subsumption & Absorbing a less specific detection into a more specific one at the same place\\
+Settlement & Choosing one value per asset and attribute by a total order over candidates\\
+Conflict record & The candidates, the chosen value and the rule that chose it\\
+Finding & A coded statement about the merged document, e.g.\ C10 (parameter set missing)\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\emph{A running example.} Fig.~\ref{fig:example} follows one asset through the toolchain: the
+RSA-3072 signature with PKCS\#1~v1.5 padding and SHA-256 that the Go program computes in scenario
+S17. The ground truth records exactly where it is and what it is (Section~\ref{sec:baseline});
+three generators report it in three different ways, which \repo{orch} scores and reconciles
+(Section~\ref{sec:orch}); and \repo{2CBOM} fuses their reports into one assessed asset
+(Section~\ref{sec:2cbom}). We return to the figure in each subsection.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  hd/.style={font=\sffamily\small\bfseries, text=#1!55!black, inner sep=1pt},
+  st/.style={draw=black!35, rounded corners=1.5pt, fill=white, text width=50mm, align=left, inner sep=2pt},
+  ar/.style={-{Latex[length=1.4mm,width=1.1mm]}, line width=0.5pt, draw=black!60},
+  xar/.style={-{Latex[length=1.6mm,width=1.3mm]}, line width=0.8pt, draw=black!70},
+  lab/.style={font=\sffamily\tiny, text=black!65, inner sep=1pt, align=left},
+  pnl/.style={draw=#1!70!black, rounded corners=3pt, fill=#1!6, line width=0.6pt, inner sep=2mm}]
+% ---------------- baseline
+\node[hd=teal] (h1) at (0,0) {\repo{baseline}: what is there};
+\node[st, below=1.8mm of h1] (a1) {\textbf{Annotated template} (Go, scenario S17)\\[1pt]
+  {\ttfamily\scriptsize \gl op:sign rsassa-pkcs1v15-sha256\\
+  \#crypto/rsa.SignPKCS1v15\textbar\\
+  rsa.SignPKCS1v15(nil,\\
+  \ privateKey, \gl alg sha-256\textasciicircum\\
+  \ rsassa-pkcs1v15-sha256\\
+  \ \#crypto.SHA256\textbar crypto.SHA256\gr,\\
+  \ digest[:])\gr}};
+\node[st, below=4mm of a1] (a2) {\textbf{Delivered source}, \texttt{main.go}, line 280\\[1pt]
+  {\ttfamily\scriptsize rsa.SignPKCS1v15(nil,\\ \ privateKey, crypto.SHA256,\\ \ digest[:])}};
+\node[st, below=4mm of a2] (a3) {\textbf{Ledger occurrences} (\texttt{ground-truth.json})\\[1pt]
+  GO-136: \texttt{op:sign}, line 280, columns 25--84\\
+  GO-137: \texttt{alg sha-256}, nested, columns 59--72};
+\node[st, below=4mm of a3] (a4) {\textbf{Asset properties} (registry)\\[1pt]
+  primitive signature; RSA-3072; PKCS\#1 v1.5 padding; SHA-256; OID 1.2.840.113549.1.1.11;
+  128-bit classical strength; NIST quantum level 0};
+\draw[ar] (a1) -- node[lab, right=1pt]{strip markers} (a2);
+\draw[ar] (a2) -- node[lab, right=1pt]{positions on the stripped text} (a3);
+\draw[ar] (a3) -- node[lab, right=1pt]{asset identifier} (a4);
+% ---------------- orch
+\node[hd=blue] (h2) at (6.05,0) {\repo{orch}: who found it, how well};
+\node[st, below=1.8mm of h2] (b1) {\textbf{Three detections at line 280}\\[1pt]
+  CryptoScan: \texttt{RSA} (one component, 12 lines)\\
+  CBOMkit: \texttt{RSA-PKCS1-1.5} (lines 275, 280)\\
+  LLM: \texttt{RSA-3072-PKCS1v1.5-SHA256}};
+\node[st, below=4mm of b1] (b2) {\textbf{Identity over the asset's four slots}\\[1pt]
+  \setlength{\tabcolsep}{1.6pt}\begin{tabular}{@{}lccccr@{}}
+  & fam. & par. & pad. & hash & score\\
+  CryptoScan & $+$ & $\cdot$ & $\cdot$ & $\cdot$ & 0.25\\
+  CBOMkit & $+$ & $\cdot$ & $+$ & $\cdot$ & 0.50\\
+  LLM & $+$ & $+$ & $+$ & $+$ & 1.00\\
+  \end{tabular}\\[1pt]
+  {\tiny $+$ match, $\cdot$ not reported; levels family, partial, exact; all located}};
+\node[st, below=4mm of b2] (b3) {\textbf{Attribute outcomes} (ledger rows)\\[1pt]
+  primitive: pke from CryptoScan is wrong, signature from CBOMkit and the LLM is right;
+  OID: rsaEncryption from CryptoScan and CBOMkit is wrong};
+\node[st, below=4mm of b3] (b4) {\textbf{Prior for the primitive} (other cases only)\\[1pt]
+  CryptoScan vs.\ LLM on Go RSA signatures; language dropped ($k=1$); 7 disagreements, all won
+  by the LLM: $P=0.5^8\approx0.004$, $p'=0.069$ $\Rightarrow$ prefer the LLM, confidence 0.93};
+\draw[ar] (b1) -- node[lab, right=1pt]{descriptors, locations} (b2);
+\draw[ar] (b2) -- node[lab, right=1pt]{best detection per tool} (b3);
+\draw[ar] (b3) -- node[lab, right=1pt]{head-to-head tables} (b4);
+% ---------------- 2cbom
+\node[hd=violet] (h3) at (12.1,0) {\repo{2CBOM}: what the inventory says};
+\node[st, below=1.8mm of h3] (c1) {\textbf{Canonical identities} (normalize, 900)\\[1pt]
+  \texttt{RSA} $\to$ \texttt{rsa}\\
+  \texttt{RSA-3072-PKCS1v1.5-SHA256} $\to$\\ \ \texttt{rsa-3072-pkcs1v15-sha2-256}\\
+  \texttt{RSA-PKCS1-1.5} $\to$ \texttt{rsa-15-pkcs1v15}: ``1.5'' is read as a parameter set, so it
+  stays a separate asset};
+\node[st, below=4mm of c1] (c2) {\textbf{Subsumption} at \texttt{main.go}:280 (resolve, 850)\\[1pt]
+  \texttt{rsa} joins the more specific asset, which keeps both tools' evidence and names};
+\node[st, below=4mm of c2] (c3) {\textbf{Settlement} of the tool primitive (settle, 500)\\[1pt]
+  pke (CryptoScan) vs.\ signature (LLM). Packaged profiles: trust 50 each, so the value order
+  picks pke and the conflict is recorded. Held-out priors: the benchmark preference picks
+  signature. The identity-derived primitive, signature, outranks both};
+\node[st, below=4mm of c3] (c4) {\textbf{Enrichment and assessment} (600, 400)\\[1pt]
+  OID, 128-bit classical strength and level 0 from the catalogue; quantum-vulnerable; IR 8547:
+  disallowed after 2035; not CNSA~2.0; migration priority medium};
+\draw[ar] (c1) -- (c2);
+\draw[ar] (c2) -- (c3);
+\draw[ar] (c3) -- (c4);
+\coordinate (bb) at (current bounding box.south);
+\begin{scope}[on background layer]
+  \node[pnl=teal, fit=(h1)(a1)(a4)(a4.south |- bb)] (P1) {};
+  \node[pnl=blue, fit=(h2)(b1)(b4)(b4.south |- bb)] (P2) {};
+  \node[pnl=violet, fit=(h3)(c1)(c4)(c4.south |- bb)] (P3) {};
+\end{scope}
+\draw[xar] (P1.east |- a3.east) -- node[lab, above=1pt]{truth} (P2.west |- a3.east);
+\draw[xar] (P2.east |- b4.east) -- node[lab, above=1pt]{prior} (P3.west |- b4.east);
+\end{tikzpicture}
+\caption{One asset through CBOMFuse: the RSA-3072 signature with PKCS\#1 v1.5 padding and SHA-256
+in the Go program (scenario S17). \repo{baseline} records where it is and what it is; \repo{orch}
+scores how three generators report it and how far each can be trusted; \repo{2CBOM} fuses the
+reports into one assessed asset. Identifiers are shown without their \texttt{2cbom:alg:}
+prefix.}\label{fig:example}
+\end{figure*}
+
+% -------------------------------------------------------------------------------------
+\subsection{\repo{baseline}: Ground Truth by Construction}\label{sec:baseline}
+% -------------------------------------------------------------------------------------
+\emph{What it solves (G1).} Fusion can only be checked against a reference that knows every asset
+and occurrence exactly, in several languages and asset kinds, leaving no judgment to scoring.
+\repo{baseline} provides that reference and keeps it easy to extend.
+
+\subsubsection{The corpus}
+One program implements 24 scenarios, from hashing, MACs, key derivation and password hashing
+through AEAD and block-cipher modes, legacy ciphers, RSA and elliptic curves to ML-KEM, ML-DSA, an
+X.509 certificate and a TLS~1.3 configuration. It is written in Python, Java, Go, TypeScript and
+C\# over 23 library components (Table~\ref{tab:corpus}). The logic is identical in every language,
+but the APIs and the ways algorithms are named are deliberately varied: a SHA-256 digest is
+\texttt{hashlib.sha256} in Python, \texttt{MessageDigest} in Java, \texttt{sha256.Sum256} in Go,
+\texttt{Hash.digest} in Node.js and \texttt{SHA256.HashData} in .NET, so a generator cannot succeed
+by matching one naming convention. All five programs were built and run; their 31 lines of output
+are byte-identical, and the deterministic scenarios reproduce published test vectors, among them
+RFC~5869 (HKDF), RFC~7914 (PBKDF2, scrypt), GCM test case~16, FIPS~197 and RFC~8032 (Ed25519).
+
+\begin{table}[t]
+\centering
+\caption{The six cases of \repo{baseline}: occurrences, assets by type (implicit algorithms in
+parentheses) and non-asset mentions.}\label{tab:corpus}
+\scriptsize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Case & Size & Occ. & Alg. & Mat. & Cert. & Prot. & Lib. & Mentions\\
+\midrule
+Python     & 365 lines & 195 & 33 (2) & 49 & 1 & 1 & 6 & 164\\
+Java       & 494 lines & 331 & 33 (2) & 49 & 1 & 1 & 4 & 107\\
+Go         & 418 lines & 181 & 33 (3) & 49 & 1 & 1 & 4 & 90\\
+TypeScript & 365 lines & 192 & 33 (3) & 49 & 1 & 1 & 7 & 96\\
+C\#        & 407 lines & 212 & 34 (3) & 49 & 1 & 1 & 2 & 95\\
+Artifacts  & 29 files  & 153 & 25 (3) & 28 & 10 & 1 & -- & 9\\
+\midrule
+Total      &           & 1{,}264 & 191 (16) & 273 & 15 & 6 & 23 & 561\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Markers, ledger and registry}
+The ground truth is produced by construction rather than by labelling a finished program
+(Fig.~\ref{fig:baseline}). Each program is written once as a template in which every
+cryptographic span is wrapped in a marker of the form
+\begin{center}\vspace{-3pt}
+\texttt{\gl ROLE ASSET\textasciicircum PARENT>PRODUCED\#SYMBOL!NOTE\textbar CODE\gr}
+\vspace{-3pt}\end{center}
+\noindent The role, one of ten, says what the span does: an import, an algorithm-specific type, an algorithm
+identifier, a key or parameter specification, a constructor, an initialization, an operation such
+as \texttt{op:sign}, a security-relevant parameter, hard-coded material or a protocol setting. The
+asset is an identifier from a registry shared by all languages; the parent links a parameter to the
+composite it serves, as SHA-256 to the signature scheme it hashes for; the produced list names key
+material created at run time, such as the private key a key-generation call returns; the symbol is
+the fully qualified API; and markers nest. A build script strips the markers to obtain the delivered
+source, and a second script computes each span's line, column and character and byte offsets on the
+stripped text, so coordinates are exact by construction rather than found by searching. In
+Fig.~\ref{fig:example} (left), the template line of scenario S17 becomes line~280 of
+\texttt{main.go} and two ledger occurrences: the signing operation (GO-136, columns 25--84) and,
+nested inside it, SHA-256 as its hash parameter (GO-137).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  inp/.style={draw=teal!70!black, fill=teal!8, rounded corners=1.5pt, align=center, inner sep=2pt, text width=#1},
+  inp/.default=25mm,
+  scr/.style={draw=black!50, fill=white, rounded corners=1.5pt, align=center, inner sep=2pt, text width=#1},
+  scr/.default=25mm,
+  out/.style={draw=black!45, fill=yellow!12, rounded corners=0.5pt, align=center, inner sep=2pt, text width=#1},
+  out/.default=25mm,
+  ar/.style={-{Latex[length=1.4mm,width=1.1mm]}, line width=0.5pt, draw=black!60},
+  lab/.style={font=\sffamily\tiny, text=black!65, inner sep=1pt, align=center}]
+\node[inp] (tmpl) at (0,0) {annotated templates\\(\texttt{*.tmpl}, five languages)};
+\node[inp] (reg) at (2.95,0) {registry: assets, properties,\\OIDs, levels, roles, libraries};
+\node[inp=21mm] (gen) at (5.8,0) {\texttt{artifacts.py}\\\texttt{generate} (once)};
+\node[scr] (strip) at (0,-1.3) {\texttt{build\_sources.py}:\\strip the markers};
+\node[scr] (docs) at (2.95,-1.3) {\texttt{docs.py}: positions on the\\stripped text; decoy scan};
+\node[out=21mm] (files) at (5.8,-1.3) {29 certificate, key, store and config files};
+\node[out] (prog) at (0,-2.55) {five programs and build files};
+\node[scr=21mm] (parse) at (5.8,-2.55) {\texttt{artifacts.py}:\\parse, verify, record};
+\node[lab, text width=27mm, below=0.6mm of prog] (run) {built and run: identical output, test vectors};
+\node[out=82mm] (outs) at (2.9,-3.95) {per case: \texttt{ground-truth.json} (assets, occurrences,
+  non-asset mentions, libraries)\ $\cdot$\ \texttt{cbom.cdx.json} (reference CBOM)\ $\cdot$\
+  \texttt{README.md}};
+\draw[ar] (tmpl) -- (strip);
+\draw[ar] (strip) -- (prog);
+\draw[ar] (strip) -- (docs);
+\draw[ar] (reg) -- (docs);
+\draw[ar] (gen) -- (files);
+\draw[ar] (files) -- (parse);
+\draw[ar] (reg.south east) -- (parse.north west);
+\draw[ar] (docs) -- (docs.south |- outs.north);
+\draw[ar] (parse) -- (parse.south |- outs.north);
+\end{tikzpicture}
+\caption{How \repo{baseline} builds its ground truth. Programs and their ledgers come from the same
+annotated templates; the Artifacts case is generated once and its truth is parsed from the
+files.}\label{fig:baseline}
+\end{figure}
+
+The ledger of each case (\texttt{ground-truth.json}) holds the assets with their properties and
+occurrences, the libraries, and the \emph{non-asset mentions}: every match of an algorithm-name
+lexicon that lies outside all marked spans, in a comment, a string or a program identifier. They are
+negative ground truth, so a scanner that reports a name can be told apart from one that finds a use.
+Asset properties (primitive, parameter set, mode, padding, curve, security levels, OID, standards,
+NIST and CNSA~2.0 status, dependencies) live in the one registry, so the same identifier means the
+same thing in every language. The S17 signature, for example, has the primitive \emph{signature},
+parameter set 3072, PKCS\#1~v1.5 padding, OID 1.2.840.113549.1.1.11, 128-bit classical strength
+and NIST quantum level~0, and it depends on \texttt{rsa-3072} and \texttt{sha-256}. The ledger also
+lists \emph{implicit} assets, which the runtime uses without a source location of their own, such
+as MGF1 inside RSA-OAEP or the TLS~1.3 cipher suites a default configuration enables; and a
+reference CycloneDX~1.6 CBOM and a human-readable README are generated from the same data.
+
+\subsubsection{The Artifacts case}
+A sixth case holds cryptography that lives in files rather than code: 29 certificate, key,
+keystore, secret and configuration files with 64 assets at 153 occurrences. They include an RSA and
+ECDSA test PKI in PEM, DER and PKCS\#7 form, an encrypted PKCS\#8 key, an OpenSSH key pair,
+PKCS\#12 and JKS stores, secrets in a dotenv file and a Terraform resource, an OpenSSL TLS~1.3
+configuration with the hybrid group X25519MLKEM768, ML-DSA-65 and ML-KEM-768 certificates, and two
+decoys. A generator script created the files once with random keys and secrets; their ground truth
+is derived by parsing them, so every fingerprint, byte range and line is exact. Recording rules
+keep the parse complete and consistent: a certificate brings its signature algorithm, that
+algorithm's hash, its subject-key algorithm and its public key, and a private key brings its
+algorithm and, where the encoding stores it, its public key. The script refuses to write anything
+if a file does not parse, a certificate does not verify under its issuer, a key does not match its
+certificate or a password does not open its container. Occurrences here are file-level: a scanner
+that names the file finds the asset, because a DER file or a keystore has no lines to point at.
+
+\subsubsection{Why this design}
+Constructing the truth from markers removes the judgment that made earlier ground truths small and
+hand-scored: no coordinate is searched for, and every asset carries the same properties in every
+language. One program in five languages makes results comparable across languages, since every
+language must yield the same 24 scenarios, while varied APIs keep the comparison from rewarding one
+naming convention. Non-asset mentions and implicit assets make the two typical errors measurable,
+reporting a name that is not a use and missing a use that has no name. Finally, the corpus grows
+without code changes elsewhere: a new scenario is a template edit plus a registry entry, and
+\repo{orch} discovers any directory that contains a ledger as a new case.
+
+% -------------------------------------------------------------------------------------
+\subsection{\repo{orch}: Measuring Generators}\label{sec:orch}
+% -------------------------------------------------------------------------------------
+\emph{What it solves (G2, G6).} Settling a conflict needs evidence of which generator is more
+reliable for the asset and attribute in question, for the release being merged; \repo{orch}
+produces that evidence reproducibly and keeps it queryable.
+
+\subsubsection{A pipeline of files}
+\repo{orch} is a sequence of stages that communicate through files (Fig.~\ref{fig:orch}), so any
+stage can be re-run alone; stored outputs can, for instance, be re-scored against a newer ground
+truth without running the tools again. It synchronizes the corpus and discovers its cases, resolves
+the newest release of every generator (the latest GitHub release, else the highest tag, else the
+branch tip), installs it from a container image or a local build, and records tag, commit, image
+digest and the version the tool writes into its own CBOMs. Each tool then runs on a copy of each
+case from which the ledger and the reference CBOM have been removed, so it cannot find the answers;
+raw outputs, full logs and a manifest of every tool and case are kept.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  stg/.style={draw=blue!70!black, fill=blue!5, rounded corners=1.5pt, align=left, inner sep=2pt,
+              text width=50mm, minimum height=6.4mm},
+  fl/.style={draw=black!45, fill=yellow!12, rounded corners=0.5pt, align=left, inner sep=1.6pt,
+             text width=28mm, font=\sffamily\scriptsize},
+  ar/.style={-{Latex[length=1.3mm,width=1.1mm]}, line width=0.5pt, draw=black!60}]
+\foreach \i/\n/\t/\f in {
+  1/Baseline/{sync the corpus; discover every case with a ledger}/{baseline commit},
+  2/Tools/{resolve the newest release; install image or build}/{\texttt{manifest.json}: tag, commit, digest},
+  3/Run/{each tool on each case copy, answers removed}/{raw CBOMs and logs},
+  4/Normalize/{CycloneDX 1.5--1.7 and IBM CBOMs to detections and descriptors}/{},
+  5/Match/{identity, location, assignment; attribute outcomes}/{ledger rows},
+  6/Score/{any category: $R$, $P$, completeness, correctness, locality; head-to-head}/{\texttt{scorecard.json}},
+  7/Reconcile/{evidence tiers, facet back-off, discount (Fig.~\ref{fig:reconcile})}/{answers with tool versions},
+  8/Export/{priors and tool profiles for 2CBOM; report}/{\texttt{priors.json}, \texttt{tools.json}, \texttt{report.md}}} {
+  \node[stg] (s\i) at (0,-0.78*\i) {\textbf{\i\ \n}: \t};
+  \ifx\f\empty\else\node[fl, right=2.2mm of s\i] (f\i) {\f};
+  \draw[ar] (s\i.east) -- (f\i.west);\fi
+}
+\foreach \i [evaluate=\i as \j using int(\i+1)] in {1,...,7} { \draw[ar] (s\i.south) -- (s\j.north); }
+\node[draw=violet!70!black, fill=violet!6, rounded corners=1.5pt, inner sep=2pt, below=3mm of s8]
+  (tc) {\repo{2CBOM}: tool profiles and \texttt{reconcile()}};
+\draw[ar] (s8.south) -- (tc.north);
+\end{tikzpicture}
+\caption{The \repo{orch} pipeline. Every stage writes files that the next one reads, and every
+output names the tool versions that produced it.}\label{fig:orch}
+\end{figure}
+
+\subsubsection{Integrating generators}
+A generator is added with one YAML specification: where its versions come from, how it is launched
+(an image and its arguments, or a local install and command), where its output lands, which exit
+codes mean success and which languages it supports. There are currently seven generators, and two of which need
+more than a command and use Python adapters. cryptobom-forge first builds a CodeQL database and runs
+inventory queries whose SARIF results it converts into a CBOM, and the LLM adapter shows a local
+model every text file of a case as numbered listings in overlapping windows of 120 lines, asks for
+the cryptographic assets it sees as JSON constrained by a schema, and assembles the answers into a
+CycloneDX~1.6 CBOM. To make the model behave like a scanner, it sees text files only, with the
+base64 inside PEM armour replaced by a placeholder and the case README (which documents the ground
+truth) left out; temperature is~0 with a fixed seed, and answers are cached under the hash of the
+request and the model digest, so a rerun repeats them.
+
+\subsubsection{Normalizing and matching}
+\repo{orch} lifts CycloneDX~1.5--1.7 and pre-standard IBM CBOMs into one detection model: asset
+type, name, OID, attributes with CycloneDX~1.6 names, occurrences, and for algorithms a
+\emph{descriptor} of six identity slots (family, parameter set, mode, padding, curve, hash). The
+same lexicon computes descriptors for tools and ground truth alike, so \texttt{AES/GCM/NoPadding}
+becomes \texttt{aes-gcm-none}; references such as \texttt{algorithmRef} are first resolved to names.
+Matching then follows Table~\ref{tab:orch}. A detection is a candidate for an asset when their
+families or OIDs agree, and its \emph{identity score} is the clipped sum of $+1$ (match), $-1$
+(conflict) and $0$ (missing) over the asset's discriminating slots, divided by their number. The S17
+signature has four such slots (Fig.~\ref{fig:example}, centre): CryptoScan's \texttt{RSA} matches
+only the family (0.25), CBOMkit's \texttt{RSA-PKCS1-1.5} adds the padding (0.5), and the LLM's
+\texttt{RSA-3072-PKCS1v1.5-SHA256} matches all four. A candidate is \emph{located} when a reported
+line lies within one line of an occurrence. All located candidates receive a detection, so one
+\texttt{AES} component that spans a GCM and a CBC call site has found both; a detection that points
+only at a non-asset mention is a \emph{lexical false positive}; otherwise the best identity wins, and
+ties are marked ambiguous. Key material is matched by compatible type (with partial credit between
+near-synonyms such as nonce and IV), size and referenced algorithm, certificates by their names and
+validity, protocols by type and version, and libraries by package URL or name. Partial credit is
+deliberate: scoring \texttt{AES} as a miss plus a false positive would hide what a fusion must reason
+about, a correct but incomplete identity.
+
+\begin{table*}[t]
+\centering
+\caption{Matching, scoring and reconciliation in \repo{orch} (scoring model~1.1).}\label{tab:orch}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{@{}p{1.45cm}L@{}}
+\toprule
+Step & Rule\\
+\midrule
+Identity & Candidates share the lexicon family or OID (material: compatible type; certificates:
+  names, validity). Score $=\sum$ of $+1$ (match), $-1$ (conflict), $0$ (missing) over the asset's
+  discriminating slots, clipped, over their number: \texttt{AES} vs.\ \texttt{AES-256-GCM} is $1/3$.\\
+Location & Same file and a line within $\pm1$ of an occurrence (artifacts: the file). Located
+  candidates all receive the detection; one only on a non-asset-mention line is a lexical false
+  positive; otherwise the best identity wins.\\
+Metrics & Recall $R$, precision $P$, completeness (attributes reported), correctness (attributes
+  right), locality (occurrences found); score $=0.35R+0.15P+0.15\,\mathit{Cpl}+0.25\,\mathit{Cor}+0.10\,\mathit{Loc}$.\\
+Reconcile & Tools $A,B$ disagree on attribute $n$ in category $X$; the first tier with enough
+  support decides: \emph{completeness} (one value missing), \emph{head-to-head} (${\geq}3$
+  disagreements, $p=P(\theta>\frac12)$, $\theta\sim\mathrm{Beta}(w_A{+}1,w_B{+}1)$), \emph{attribute}
+  (${\geq}5$ reports each, $p=P(\theta_A>\theta_B)$), \emph{category}, \emph{global}. Facets are
+  dropped one at a time while support is short; after $k$ drops, $p'=\frac12+(p-\frac12)/(1+0.15k)$;
+  below confidence 0.6 the answer is \emph{undecided}.\\
+Export & Scorecard, priors and 2CBOM tool profiles: trust $=$ round$(100\cdot$score$)$ in
+  $[20,95]$; strengths: attributes right ${\geq}80\,\%$ of the time in ${\geq}5$ reports.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsubsection{Ledger, categories and scores}
+For every tool, case and asset the evaluator writes one ledger row with the match level, identity
+score, attribute outcomes and the asset's facets (language, case, asset type, subtype, family,
+scenarios, libraries, whether it is implicit, whether it is post-quantum), plus one row for every
+unmatched detection. A \emph{category} is any set of facet values, so a category that was never
+precomputed, such as Go RSA signatures in scenario S17, can still be scored exactly at query time.
+Per category, \repo{orch} reports recall, precision, completeness (the share of expected attributes
+a tool reports), correctness (the share of reported attributes that are right), locality (the share
+of occurrences found) and a weighted score (Table~\ref{tab:orch}). For two tools it also builds
+head-to-head tables that count, per attribute, how often both agree, only one is right or both are
+wrong.
+
+\subsubsection{Reconciliation}
+These tables answer the question a fusion asks: tools $A$ and $B$ disagree on an attribute of an
+asset in category $X$; which one is more likely right, and how sure is that? \texttt{reconcile()}
+walks a ladder of evidence tiers (Fig.~\ref{fig:reconcile}). If one value is missing, the tool that
+has one wins. Otherwise, with at least three disagreements in the category, the head-to-head record
+decides through a Beta posterior; with at least five reports from each tool, their correctness
+rates for the attribute are compared; and failing both, the composite scores of the category, then
+the overall scores decide. Within a tier, facets are dropped one at a time until the support
+suffices, and each drop pulls the answer towards indifference. A Beta posterior turns ``right seven
+times out of nine'' into a probability that reflects the amount of evidence, and the discount keeps
+an answer borrowed from a broader category from sounding as sure as a direct one.
+
+In our run (Fig.~\ref{fig:example}, centre), CryptoScan calls the S17 signature a public-key
+encryption and the LLM a signature. With priors from the other cases, reconciliation drops the
+language facet and finds seven disagreements on RSA signatures, all won by the LLM: $P=0.5^8\approx
+0.004$ that CryptoScan is more reliable, 0.069 after the discount. It prefers the LLM with
+confidence 0.93, as the ground truth does, and records the tier, the category it used, the support
+and both tool versions.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  q/.style={draw=black!55, fill=white, rounded corners=1.5pt, align=center, inner sep=2pt, text width=52mm},
+  tier/.style={draw=blue!70!black, fill=blue!5, rounded corners=1.5pt, align=left, inner sep=2pt,
+               text width=52mm},
+  side/.style={draw=black!40, fill=yellow!10, rounded corners=1.5pt, align=left, inner sep=2pt,
+               text width=22mm, font=\sffamily\tiny},
+  ar/.style={-{Latex[length=1.3mm,width=1.1mm]}, line width=0.5pt, draw=black!60},
+  lab/.style={font=\sffamily\tiny, text=black!65, inner sep=1pt}]
+\node[q] (qq) at (0,0) {$A$ and $B$ disagree on attribute $n$ of an asset in category $X$};
+\node[tier, below=3.2mm of qq] (t1) {\textbf{1 completeness}: one value missing $\Rightarrow$ the
+  tool that has one, with its correctness rate};
+\node[tier, below=2.4mm of t1] (t2) {\textbf{2 head-to-head}: ${\geq}3$ disagreements:\\
+  $p=P(\theta>\frac12)$, $\theta\sim\mathrm{Beta}(w_A{+}1,w_B{+}1)$};
+\node[tier, below=2.4mm of t2] (t3) {\textbf{3 attribute}: ${\geq}5$ reports each:\\
+  $p=P(\theta_A>\theta_B)$ from correctness rates};
+\node[tier, below=2.4mm of t3] (t4) {\textbf{4 category}: composite scores in $X$ as rates};
+\node[tier, below=2.4mm of t4] (t5) {\textbf{5 global}: overall scores};
+\node[q, below=3.2mm of t5] (dd) {after $k$ facet drops,\\ $p'=\frac12+(p-\frac12)/(1+0.15k)$:
+  prefer $A$ or $B$;\\ \emph{undecided} below confidence 0.6};
+\node[side, right=2.4mm of t2.north east, anchor=north west] (bo) {\textbf{back-off}: while the
+  support is short, drop the next facet: case, scenario, library, implicit, PQC, language, family,
+  subtype, asset type};
+\node[side, right=2.4mm of t4.north east, anchor=north west] (ex) {\textbf{S17}: language dropped
+  ($k=1$); tier~2 with 7 disagreements; $p'=0.069$ $\Rightarrow$ the LLM, 0.93};
+\draw[ar] (qq) -- (t1);
+\foreach \a/\b in {t1/t2,t2/t3,t3/t4,t4/t5} \draw[ar] (\a) -- node[lab, right=1pt]{support too low} (\b);
+\draw[ar] (t5) -- (dd);
+\draw[ar, dashed] (bo.west) -- (bo.west -| t2.east);
+\draw[ar, dashed] (ex.west) -- ($(t2.east)!0.5!(t2.south east)$);
+\end{tikzpicture}
+\caption{How \texttt{reconcile()} answers ``which of two tools is more likely right?'' The first tier
+with enough support decides; every facet dropped to find support discounts the
+answer.}\label{fig:reconcile}
+\end{figure}
+
+\subsubsection{Export to 2CBOM}
+Each run writes its scores, head-to-head tables and full ledger to \texttt{scorecard.json}, the same
+without the ledger to \texttt{priors.json}, a Markdown report, and a tool profile in \repo{2CBOM}'s
+schema. A tool's \emph{trust} is its overall score times 100, rounded and clamped to
+$[20,95]$, and its \emph{strengths} are the attributes it stated correctly at least 80\,\% of the
+time in at least five reports. Every output names the baseline commit, the scoring-model version
+and the exact tool versions that produced it. As an acceptance test, the corpus' reference CBOM
+scores 1.000 on every case, and a seeded, degraded copy 0.849 (recall 0.748).
+
+\subsubsection{Why this design}
+Generators fail in different places: the LLM reads much and invents material, CryptoScan names
+families, and file scanners see only files. One trust number per tool would hide exactly what a
+fusion needs, so reliability is measured per category and attribute. Keeping rows rather than
+aggregates lets any category be scored later; a Bayesian comparison replaces thresholds with
+probabilities that carry their evidence; and recording every version makes priors reproducible and
+lets \repo{2CBOM} notice when it merges a tool version the benchmark never measured.
+
+% -------------------------------------------------------------------------------------
+\subsection{\repo{2CBOM}: Canonical, Explainable Fusion}\label{sec:2cbom}
+% -------------------------------------------------------------------------------------
+\emph{What it solves (G3--G5).} Given any set of CBOMs, produce one inventory in which each asset
+has one identity, every value has a recorded origin, every disagreement is resolved by a stated
+rule and every asset is assessed against a migration policy, independently of input order.
+
+\subsubsection{An expert system}
+\repo{2CBOM} is a rule-based expert system (Fig.~\ref{fig:engine}). Input documents, in
+CycloneDX~1.5--1.7 or IBM's pre-standard format, are lifted syntactically into immutable typed
+facts: a source with its tool and a content-derived identifier, raw assets, raw evidence, raw
+relations and raw components. Secret values are dropped on the way in. The facts enter a working
+memory with set semantics, on which 46 rules in seven phases (Table~\ref{tab:rules}) run under a
+forward-chaining engine. On every cycle the engine fires all unfired bindings of the
+highest-salience rule that has any; rules only add facts, and the single negation is stratified.
+The run therefore reaches a unique least fixpoint whatever the order in which inputs were asserted,
+which makes the merge commutative, associative and idempotent; the specification proves this, and
+the tests check it. From the fixpoint, one asset per canonical identity is assembled with its
+settled attributes, evidence, aliases, sources and assessment, every collection is sorted by content
+and the document is sealed. Every firing is traced, so \texttt{twocbom explain} can replay why an
+asset has a given identity, value or class. Merging the seven CBOMs of the Go case, for instance,
+takes 35 cycles and 2{,}053 rule firings.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  bx/.style={draw=violet!70!black, fill=violet!6, rounded corners=1.5pt, align=center, inner sep=2pt,
+             text width=#1},
+  bx/.default=50mm,
+  io/.style={draw=black!45, fill=yellow!12, rounded corners=0.5pt, align=center, inner sep=2pt,
+             text width=#1},
+  io/.default=24mm,
+  ar/.style={-{Latex[length=1.3mm,width=1.1mm]}, line width=0.5pt, draw=black!60},
+  lab/.style={font=\sffamily\tiny, text=black!65, inner sep=1pt, align=center}]
+\node[io=52mm] (in) at (0,0) {generator CBOMs: CycloneDX 1.5--1.7, IBM 1.4-cbom};
+\node[bx, below=3.2mm of in] (ing) {\textbf{ingest}: lift to raw facts (source, assets, evidence,
+  relations, components); drop secret values};
+\node[bx, below=3.2mm of ing] (wm) {\textbf{working memory}: immutable typed facts, set semantics};
+\node[bx, below=5.2mm of wm] (ag) {\textbf{agenda}: unfired bindings of the highest-salience rule;
+  46 rules in 7 phases (Table~\ref{tab:rules})};
+\node[bx, below=3.2mm of ag] (fp) {\textbf{fixpoint}: unique and independent of input order};
+\node[bx, below=3.2mm of fp] (as) {\textbf{assemble and seal}: sort by content; RFC 8785 JSON,
+  SHA-256 digest, UUIDv5 serial};
+\node[io=16mm, below=3.6mm of as.south west, anchor=north west] (doc) {2CBOM document};
+\node[io=18mm, below=3.6mm of as.south, anchor=north] (cdx) {CycloneDX 1.6 projection};
+\node[io=16mm, below=3.6mm of as.south east, anchor=north east] (tr) {trace for \texttt{explain}};
+\draw[ar] (in) -- (ing);
+\draw[ar] (ing) -- (wm);
+\draw[ar] ([xshift=-6mm]wm.south) -- node[lab, left=1pt]{match} ([xshift=-6mm]ag.north);
+\draw[ar] ([xshift=6mm]ag.north) -- node[lab, right=1pt]{fire: add facts} ([xshift=6mm]wm.south);
+\draw[ar] (ag) -- node[lab, right=1pt]{no activation left} (fp);
+\draw[ar] (fp) -- (as);
+\draw[ar] (as.south west) ++(8mm,0) -- (doc.north);
+\draw[ar] (as) -- (cdx);
+\draw[ar] (as.south east) ++(-8mm,0) -- (tr.north);
+\end{tikzpicture}
+\caption{The \repo{2CBOM} expert system. Rules only add facts, so the recognize--act cycle reaches
+the same fixpoint for any input order.}\label{fig:engine}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\caption{The \repo{2CBOM} rule base, by salience band of the forward-chaining engine.}\label{tab:rules}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{@{}llrLp{4.1cm}@{}}
+\toprule
+Salience & Phase & Rules & What the rules do & Facts derived\\
+\midrule
+900 & normalize & 5 & Canonical identity candidates for algorithms (grammar), certificates, key material, protocols and components & candidate identities\\
+850 & resolve & 2 & Subsumption: a generic algorithm joins a more specific one at the same file and line; a certificate known only by its names joins its fingerprint-identified copy & subsumption links\\
+800--775 & resolve & 6 & Canonical assets and components, provenance-tagged attribute candidates, evidence, typed relations, dangling references & assets, members, aliases, attribute candidates, evidence, relations\\
+700--690 & closure & 8 & Certificate $\to$ signature and key algorithms; key $\to$ algorithm (refining a generic one by the key's size) and protecting mechanism; protocol $\to$ suites and references; hybrid $\to$ parts & relations, cipher suites\\
+600--590 & enrich & 2 & Catalogue knowledge: security levels, OIDs, standards, FIPS status; levels of hybrids & knowledge-base candidates\\
+500 & settle & 1 & One value per attribute by the total order; conflict records; benchmark preference & resolved values, conflicts\\
+400--380 & assess & 4 & Quantum class, IR 8547 status, CNSA~2.0, migration priority; worst constituent wins & assessments\\
+300--280 & check & 18 & Conformance findings C01--C20 under the core and strict profiles; readiness findings & findings\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsubsection{Canonical identity}
+Identity comes first, because every later rule joins facts on it. For algorithms, a
+canonicalization function maps a raw name and the component's structured hints to a descriptor in
+seven deterministic stages (Fig.~\ref{fig:canon}): an OID lookup; decomposition of names shaped like cipher suites
+(\texttt{TLS\_\ldots}, \texttt{SSL\_\ldots}); a lexicon of whole names (\texttt{x25519mlkem768},
+\texttt{desede}, \ldots); greedy longest-match segmentation of the name, stripped of separators,
+over 265 atoms of family, hash, mode, padding and curve names; interpretation of the atoms by a
+fixed family priority (KDF, DRBG, MAC, PQC, classical public key, AEAD, symmetric, hash), which also
+maps pre-standard names such as Kyber and Dilithium to their FIPS names; hints that fill the slots a
+name leaves open, the name winning any contradiction (finding C20); and conventions, such as dropping
+a padding from an AEAD mode. \texttt{AES128-GCM}, \texttt{aes-128-gcm} and OID
+2.16.840.1.101.3.4.1.6 all become \cid{2cbom:alg:aes-128-gcm}; \texttt{SHA256withRSA} and
+\texttt{RSASSA-PKCS1-v1\_5 with SHA-256} both become \cid{2cbom:alg:rsa-pkcs1v15-sha2-256};
+\texttt{Kyber768} becomes \cid{ml-kem-768}, keeping the old name as an alias; and hybrids compose
+(\cid{x25519+ml-kem-768}). Canonical strings are fixed points of the grammar, so a 2CBOM document
+fed back as input keeps its identifiers. A name that cannot be canonicalized keeps an
+\emph{unresolved} identifier and raises a finding instead of being guessed (P4). Other asset kinds
+take the strongest identity basis their detection offers (Table~\ref{tab:identity}): certificates a
+fingerprint, else names, serial and validity, else their file; key material a fingerprint, an
+identifier, or its type, file, size and algorithm, whether that algorithm is named inline or by
+reference; protocols their type and version; components their package URL.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize,
+  stg/.style={draw=violet!70!black, fill=violet!6, rounded corners=1.5pt, align=left, inner sep=2pt,
+              text width=20mm, minimum height=6.4mm},
+  ex/.style={align=left, inner sep=1pt, text width=59mm},
+  io/.style={draw=black!45, fill=yellow!12, rounded corners=0.5pt, align=left, inner sep=2pt,
+             text width=81mm},
+  ar/.style={-{Latex[length=1.3mm,width=1.1mm]}, line width=0.5pt, draw=black!60}]
+\matrix (m) [matrix of nodes, row sep=1.6mm, column sep=2.2mm,
+  column 1/.style={nodes={stg}}, column 2/.style={nodes={ex}}] {
+  \textbf{1 OID} in the catalogue &
+    \texttt{2.16.840.1.101.3.4.1.6} $\to$ \texttt{aes-128-gcm}\\
+  \textbf{2 Cipher suite} split into parts &
+    \texttt{TLS\_AES\_128\_GCM\_SHA256} $\to$ a suite of \texttt{aes-128-gcm} and \texttt{sha2-256}\\
+  \textbf{3 Whole names}: 49 aliases, hybrid groups &
+    \texttt{DESede} $\to$ \texttt{tdea}; \texttt{NativePRNG} $\to$ \texttt{drbg};
+    \texttt{X25519MLKEM768} $\to$ \texttt{x25519+ml-kem-768}\\
+  \textbf{4 Segmentation}: longest match, 265 atoms &
+    \texttt{RSA-3072-PKCS1v1.5-SHA256} $\to$
+    \texttt{rsa\,\textbar\,3072\,\textbar\,pkcs1v15\,\textbar\,sha256}, but
+    \texttt{RSA-PKCS1-1.5} $\to$ \texttt{rsa\,\textbar\,pkcs1\,\textbar\,15} (Section~\ref{sec:limits})\\
+  \textbf{5 Interpretation} by family priority &
+    public key before hash: family \texttt{rsa}, parameter set 3072, padding \texttt{pkcs1v15}, hash
+    \texttt{sha2-256}; pre-standard \texttt{Dilithium3} $\to$ \texttt{ml-dsa-65} (C16)\\
+  \textbf{6 Hints} from CycloneDX fields &
+    fill the slots a name leaves open, such as a parameter set; a hint that contradicts the name
+    loses (C20)\\
+  \textbf{7 Conventions}, primitive &
+    \texttt{AES/GCM/NoPadding} $\to$ \texttt{aes-gcm}, as AEAD modes take no padding; RSA with a
+    hash defaults to PKCS\#1~v1.5 and is a signature\\
+};
+\node[io, above=2.6mm of m] (in) {a detection's name and its CycloneDX hints (primitive, parameter
+  set, mode, padding, curve, OID)};
+\node[io, below=2.6mm of m] (out) {canonical identifier
+  \texttt{2cbom:alg:rsa-3072-pkcs1v15-sha2-256}, primitive \emph{signature}, confidence 1.0 (0.8
+  with extra families, 0.7 with unparsed residue); no descriptor: an unresolved identifier and
+  finding C01};
+\draw[ar] (in.south -| m-1-1.north) -- (m-1-1.north);
+\foreach \i [evaluate=\i as \j using int(\i+1)] in {1,...,6} {\draw[ar] (m-\i-1) -- (m-\j-1);}
+\draw[ar] (m-7-1.south) -- (m-7-1.south |- out.north);
+\end{tikzpicture}
+\caption{How \repo{2CBOM} canonicalizes an algorithm name, with examples checked with
+\texttt{twocbom canon}. A name recognized whole by stages 1--3 skips segmentation and interpretation;
+the LLM's name in the running example passes stages 4 to 7.}\label{fig:canon}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Identity bases of the non-algorithm asset kinds, in order of precedence (confidence of
+the basis in parentheses).}\label{tab:identity}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}p{1.25cm}Lp{2.1cm}@{}}
+\toprule
+Kind & Identity basis & Identifier\\
+\midrule
+Certificate & fingerprint (1.0) $\succ$ subject, issuer, serial and validity (0.9) $\succ$ file (0.6) & \cid{cert:fp:sha256:...}\\
+Key material & fingerprint (1.0) $\succ$ identifier (0.9) $\succ$ type, algorithm, file and size (0.7) $\succ$ source (0.3) & \cid{key:private-key:loc:...}\\
+Protocol & type and normalized version & \cid{proto:tls-1.3}\\
+Component & package URL (1.0) $\succ$ CPE (0.9) $\succ$ group, name and version (0.7) & \cid{comp:pkg:...}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{Subsumption and provenance}
+Two rules join detections before assets are created. A generic algorithm detection is absorbed by
+a more specific one at the same file and line, the most specific winning; and a certificate known
+only by its names is absorbed by the fingerprint-identified copy with the same names and validity.
+In Fig.~\ref{fig:example} (right), CryptoScan's \texttt{RSA}, reported on twelve lines of the S17
+function, thus joins the LLM's \texttt{RSA-3072-PKCS1v1.5-SHA256} at line~280. CBOMkit's
+\texttt{RSA-PKCS1-1.5}, whose separators the grammar strips so that ``1.5'' becomes a parameter set
+15, stays a separate asset. Each asset then collects \emph{attribute candidates} with their
+provenance: the source, or the knowledge base, or the canonical identity they were derived from,
+together with the tool's strength for the attribute, its trust and the evidence's confidence.
+
+\subsubsection{Settlement}
+Settlement picks one value per attribute as the minimum of a total order: knowledge-base values
+come before values derived from the canonical identity, which come before tool values; among
+tools, benchmark preference, tool strength, trust and confidence decide in turn, and the value
+itself and the origin identifier break remaining ties by content. The benchmark preference is a
+Copeland score: for each pair of candidates from different benchmarked tools, \repo{orch}'s
+\texttt{reconcile()} is asked which tool is more reliable for that attribute in the asset's category
+(language, asset type, subtype, family); a decided answer adds one to the preferred candidate and
+subtracts one from the other, while an undecided one leaves strength and trust in charge.
+Multi-valued attributes, such as crypto functions, are merged by union. Every disagreement becomes a
+conflict record that lists the candidates, the chosen value, the rule that chose it and the answers
+consulted. In the running example CryptoScan asserts the primitive \emph{pke} and the LLM
+\emph{signature}. With the packaged tool profiles both have trust 50, so the value order picks pke
+and the record shows that the tools could not be told apart; with priors from the other cases,
+reconciliation prefers the LLM (confidence 0.93) and the value becomes \emph{signature}. The
+primitive derived from the canonical identity, which outranks both, is \emph{signature} either way.
+
+\subsubsection{Closure and enrichment}
+Closure rules complete the inventory: a certificate is linked to its signature and subject-key
+algorithms, key material to the algorithm it instantiates (refining a generic algorithm by the
+key's size), a protocol to the constituents of its cipher suites, and a hybrid to its parts. The
+knowledge base, a set of versioned JSON files, then supplies what no tool should decide: a
+catalogue of 83 algorithm families with 123 parameter sets and 80 algorithm OIDs, aligned with
+SP~800-57, FIPS~203--205, SP~800-208 and CNSA~2.0; the lexicon of 265 atoms and 49 whole names;
+compliance policies; and tool profiles. Its security levels and OIDs are authoritative: a tool value
+that differs remains a candidate and raises finding C13 for levels or C14 otherwise. The S17
+signature thus receives OID 1.2.840.113549.1.1.11, 128-bit classical strength and NIST quantum
+level~0, whatever the tools reported.
+
+\subsubsection{Assessment}
+Assessment rules give every asset a quantum class, totally ordered by badness: \emph{classically
+weak} $<$ \emph{quantum-vulnerable} $<$ \emph{unknown} $<$ \emph{quantum-safe}. An algorithm is
+classically weak if its family is, if its classical strength is below 112 bits or if it relies on a
+broken hash such as SHA-1 or MD5; otherwise it takes its family's class, which is
+quantum-vulnerable for RSA, DSA, Diffie--Hellman and the elliptic-curve families, quantum-safe for
+symmetric, hash and post-quantum families, and unknown for families the knowledge base lacks. The
+class and the classical strength determine the IR~8547 status (acceptable, deprecated after 2030,
+disallowed after 2035, or disallowed), the CNSA~2.0 and FIPS flags and a migration priority:
+\emph{immediate} for classically weak assets, \emph{high} for quantum-vulnerable ones that protect
+confidentiality and are therefore exposed to harvest-now-decrypt-later attacks, \emph{medium} for
+other quantum-vulnerable ones, and \emph{low} or \emph{none} for quantum-safe assets outside or
+inside CNSA~2.0. Certificates, key material, protocols and cipher suites take the worst class of
+what they depend on, so an unassessed part never yields ``safe'' (P4). The S17 signature is
+quantum-vulnerable with 128-bit classical strength, hence disallowed after 2035 under the knowledge
+base's schedule, and its priority is medium because a signature authenticates rather than encrypts.
+
+\subsubsection{Conformance and the document}
+Check rules turn gaps into coded findings (Table~\ref{tab:findings}) whose severity depends on the
+profile. The \emph{core} profile checks structural validity; the \emph{strict} profile, meant for
+PQC compliance, makes unresolved identities, unknown assessments, missing parameter sets of located
+algorithms, certificates without a signature algorithm and public or private keys without an
+algorithm into errors, and a document is conformant when it has no error. The sealed document lists
+assets, components and typed relations, findings and conformance, a summary, and a lineage of
+sources, conflict records, knowledge-base and rule-set versions and any benchmark used. It is
+serialized as RFC~8785 canonical JSON; its digest is SHA-256 over everything except the integrity
+block, the serial number and the timestamp, and its serial number is a UUIDv5 of that digest, so
+equal inputs give byte-identical documents. \repo{2CBOM} never carries secret values (finding C18
+records any it drops) and projects the document onto CycloneDX~1.6 for existing consumers; the
+projection is lossy but conformant.
+
+\begin{table}[t]
+\centering
+\caption{Findings of \repo{2CBOM} and their severity under the strict profile (core profile in
+parentheses where it differs).}\label{tab:findings}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}p{0.95cm}Lp{1.55cm}@{}}
+\toprule
+Code & Meaning & Severity\\
+\midrule
+C01 & Algorithm identity unresolved & error (warning)\\
+C02 & Asset without evidence; evidence without location & error; warning\\
+C03 & Quantum class unknown & error (warning)\\
+C04 & Relation points to nothing & warning\\
+C05, C06 & Certificate without signature or subject-key algorithm & error (warning); warning\\
+C07, C08 & Protocol without suites; suite not resolved & warning\\
+C09 & Key without algorithm (public, private key) & error (warning)\\
+C10 & Located algorithm without parameter set or curve & error (warning)\\
+C11, C12 & Value outside a closed vocabulary; invalid validity & error\\
+C13, C14 & Knowledge base overrides a tool; tools disagree & warning; info\\
+C15 & Identity rests on a file, not a fingerprint & warning\\
+C16, C17 & Pre-standard name mapped; non-standard input & info\\
+C18 & Secret value dropped & warning\\
+C19, C20 & TLS 1.3 key exchange unknown; hint contradicts name & warning\\
+P01, P02 & Classically weak; quantum-vulnerable asset & warning; info\\
+I01--I03 & Subsumed; refined; unbenchmarked tool version & info\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{Why this design}
+An expert system suits fusion for three reasons. Its knowledge (lexicon, catalogue, policies, tool
+profiles) is data that an auditor can read and change without touching code (P3). Monotonic rules
+over a set of facts make order independence a property of the method rather than of careful coding.
+And the trace answers the question an auditor asks of any value in an inventory: where did it come
+from, and why did it win? Placing the knowledge base above every tool keeps security levels
+consistent across inputs, and placing \emph{unknown} below \emph{safe} keeps incomplete evidence
+from producing reassuring results.
+
+% -------------------------------------------------------------------------------------
+\subsection{Putting the Components Together}\label{sec:workflow}
+% -------------------------------------------------------------------------------------
+In practice the components run in two loops (Fig.~\ref{fig:usage}). The \emph{benchmark loop} runs
+whenever a generator publishes a release: \texttt{orchestrator run} resolves, installs and runs
+every generator on the corpus and exports the scorecard, priors and tool profiles. The
+\emph{production loop} scans a system with the same generator versions and merges their CBOMs with
+that run as the benchmark. In the merged document, finding I03 marks any source produced by a tool
+version the benchmark did not measure, whose priors may therefore not carry over; the error findings
+show what still blocks strict conformance; and \texttt{twocbom explain} replays the rule firings
+behind an asset's identity, values and class. A third command checks the method itself: \texttt{twocbom evaluate} merges every corpus case of a run and scores the
+merges next to the tools and their concatenation, which is how the results of the next section were
+produced.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\node[draw=black!40, fill=black!3, rounded corners=1.5pt, align=left, inner sep=3pt, text width=83mm,
+      font=\ttfamily\scriptsize] {%
+\textcolor{black!55}{\# benchmark loop: once per generator release}\\
+\$ orchestrator run\\[3pt]
+\textcolor{black!55}{\# production loop: merge the CBOMs of a system}\\
+\$ twocbom merge cboms/*.json -{}-benchmark results/<run> \textbackslash\\
+\ \ \ \ -o merged.2cbom.json -{}-cyclonedx merged.cdx.json \textbackslash\\
+\ \ \ \ -{}-trace trace.json\\
+\$ twocbom explain trace.json \textbackslash\\
+\ \ \ \ 2cbom:alg:rsa-3072-pkcs1v15-sha2-256\\[3pt]
+\textcolor{black!55}{\# checking the method on the corpus}\\
+\$ twocbom evaluate results/<run> -{}-calibration held-out};
+\end{tikzpicture}
+\caption{CBOMFuse in four commands: benchmark the generators, merge a system's CBOMs with the
+benchmark's priors, explain a value, and score merges against the ground truth.}\label{fig:usage}
+\end{figure}
+
+% =====================================================================================
+\section{Evaluation}\label{sec:eval}
+% =====================================================================================
+We now measure what the three components deliver together: how well current generators inventory
+the corpus, whether fusion beats its inputs, what calibration with priors changes, and whether the
+merge is deterministic.
+
+\emph{Setup.} The run behind Table~\ref{tab:results} used every generator \repo{orch} supports,
+each at its newest release on 26 November 2026: CBOMkit-action~2.3.0~\cite{cbomkitaction} and
+CBOMkit-theia~1.1.2~\cite{cbomkittheia} as container images, cdxgen~\cite{cdxgen} from its
+\texttt{latest} image (13.2.0; the v13.8.0 image was unavailable), cryptobom-forge~1.1.0~\cite{cryptobomforge}
+with CodeQL~2.27.6, CryptoScan~1.5.0~\cite{cryptoscan}, CBOM-Lens~1.1.1~\cite{cbomlens}, and the
+4-billion-parameter \texttt{qwen3.5:4b} model served by Ollama~0.40.18 at temperature~0 with a fixed
+seed. The run took 72 minutes, 54 of them for the LLM; re-scoring it on a second machine reproduced
+its scorecard exactly. \texttt{twocbom evaluate} merges each case's CBOMs under the strict profile
+and scores the projection, the concatenation and every tool with \repo{orch}'s evaluator, using
+packaged tool profiles (\emph{none}) or priors from the other cases (\emph{held-out}) or all cases
+(\emph{in-sample}).
+
+\begin{table*}[t]
+\centering
+\caption{Generators, their concatenation (whose recall is the union's) and 2CBOM merges on the six
+cases ($n$: ground-truth assets in the cases covered; time per case).}\label{tab:results}
+\scriptsize
+\setlength{\tabcolsep}{3.1pt}
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+CBOM & Cases & $n$ & $R$ & $P$ & \emph{Cpl} & \emph{Cor} & \emph{Loc} & Score & FP & Time\\
+\midrule
+CBOM-Lens 1.1.1        & 6 & 508 & .098 & .981 & .890 & .944 & .934 & .645 & 1   & 0.2\,s\\
+CBOMkit 2.3.0          & 4 & 353 & .244 & .819 & .562 & .829 & .652 & .565 & 28  & 1.5--15\,s\\
+CBOMkit-theia 1.1.2    & 6 & 508 & .069 & .987 & .600 & .746 & .843 & .533 & 1   & 0.4--0.5\,s\\
+cdxgen 13.2.0          & 5 & 444 & .108 & .686 & .632 & .887 & .000 & .457 & 27  & 4--25\,s\\
+cryptobom-forge 1.1.0  & 2 & 178 & .213 & .887 & .464 & .694 & .780 & .529 & 6   & 8--51\,s\\
+CryptoScan 1.5.0       & 6 & 508 & .313 & .877 & .237 & .681 & .801 & .527 & 18  & 0.1\,s\\
+LLM (qwen3.5:4b)       & 6 & 508 & .644 & .696 & .633 & .772 & .798 & .697 & 178 & 2--20\,min\\
+\midrule
+Concatenation          & 6 & 508 & .756 & .776 & .689 & .855 & .898 & .788 & 259 & --\\
+2CBOM merge$^{a}$      & 6 & 508 & .762 & .711 & .832 & .850 & .892 & .800 & 228 & 0.3--1.7\,s\\
+\midrule
+2CBOM on reference CBOM$^{b}$ & 6 & 508 & .978 & .990 & .986 & .930 & 1.00 & .971 & 5 & --\\
+\bottomrule
+\end{tabular}\\[2pt]
+{\scriptsize $^{a}$Same under all calibrations.\quad $^{b}$Reference CBOM as sole input.\par}
+\end{table*}
+
+\emph{Generators.} Table~\ref{tab:bytype} shows where each tool's recall comes from. The LLM is
+the one generator that reads code broadly: it recalls 64.4\,\% of the ground truth, 56\,\% of the key
+material and 78\,\% of the libraries, but adds 178 false positives, mostly ciphertexts, signatures
+and digests the corpus does not count as material and imports reported as libraries, and needs 2
+to 20 minutes per case. No other tool recalls a third of the assets in its cases. CryptoScan finds
+three quarters of the algorithms and most certificates but mostly names families and almost never
+reports key material; CBOMkit and cryptobom-forge find half the algorithms in the languages they
+support, and CBOMkit states their details well; CBOM-Lens and CBOMkit-theia read files only; and
+cdxgen is the only other tool that reports libraries (19 of 23).
+
+\begin{table}[t]
+\centering
+\caption{Recall by asset type over the cases each CBOM covers (darker cells: higher recall).}\label{tab:bytype}
+\scriptsize
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+CBOM & Alg. & Material & Cert. & Prot. & Lib. & All\\
+\midrule
+CBOM-Lens       & \rc{3}{.08}  & \rc{4}{.09}  & \rc{27}{.67}  & .00          & .00          & \rc{4}{.098}\\
+CBOMkit         & \rc{20}{.50} & \rc{4}{.09}  & .00           & \rc{10}{.25} & .00          & \rc{10}{.244}\\
+CBOMkit-theia   & \rc{3}{.07}  & \rc{2}{.06}  & \rc{13}{.33}  & \rc{7}{.17}  & .00          & \rc{3}{.069}\\
+cdxgen          & \rc{5}{.12}  & \rc{1}{.03}  & \rc{8}{.20}   & \rc{8}{.20}  & \rc{33}{.83} & \rc{4}{.108}\\
+cryptobom-forge & \rc{21}{.52} & \rc{2}{.04}  & .00           & .00          & .00          & \rc{9}{.213}\\
+CryptoScan      & \rc{30}{.75} & \rc{1}{.02}  & \rc{29}{.73}  & .00          & .00          & \rc{13}{.313}\\
+LLM             & \rc{30}{.76} & \rc{22}{.56} & \rc{13}{.33}  & \rc{33}{.83} & \rc{31}{.78} & \rc{26}{.644}\\
+\midrule
+Concatenation   & \rc{35}{.87} & \rc{26}{.65} & \rc{40}{1.00} & \rc{40}{1.00} & \rc{33}{.83} & \rc{30}{.756}\\
+2CBOM merge     & \rc{36}{.90} & \rc{26}{.64} & \rc{40}{1.00} & \rc{40}{1.00} & \rc{33}{.83} & \rc{30}{.762}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{Fusion.} The merge recalls 76.2\,\% of the assets, 11.8 points more than the LLM and 0.6
+more than all tools together, and lifts completeness from 0.689 (concatenation) to 0.832, mostly
+through knowledge-base enrichment: quantum security levels are filled for 140 of 147 detected
+algorithms (85\,\% right), against 2 when concatenated, and without OIDs and levels completeness is
+0.824 against 0.809. It adds six assets no tool was credited with, as closure derives AES-128-GCM
+and SHA-384 from TLS~1.3 suites and X25519 from a hybrid, and canonicalization reads CBOMkit's
+\texttt{NATIVEPRNG} as the platform CSPRNG; it loses three credited to tools only through
+ambiguous or near-empty matches. Its score of 0.800 beats every tool on the tool's own cases
+(the LLM: 0.697) and the concatenation (0.788); case by case (Fig.~\ref{fig:percase}), it beats the
+best single tool everywhere and the concatenation everywhere but Artifacts (Section~\ref{sec:limits}).
+Fusion cuts false positives from 259 to 228, chiefly key material (123 to 84), yet precision falls (0.711 vs.\ 0.776) because the evaluator credits every duplicate: 897 of
+the concatenation's 1{,}156 entries match an asset, against 560 of the merge's 788.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=\columnwidth, height=4.3cm, xmin=0.67, xmax=0.92,
+  ytick={1,...,6}, yticklabels={Artifacts,TypeScript,Python,Java,Go,C\#}, ymin=0.4, ymax=6.6,
+  yticklabel style={font=\scriptsize}, xticklabel style={font=\scriptsize,
+  /pgf/number format/.cd, fixed, fixed zerofill, precision=2},
+  xlabel={score}, xlabel style={font=\scriptsize}, xmajorgrids, grid style={black!12},
+  axis line style={black!60}, tick style={black!60},
+  legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, legend columns=3, draw=none,
+    column sep=5pt}]
+\foreach \y/\lo/\hi in {6/0.7389/0.7980, 5/0.6970/0.7776, 4/0.7214/0.7937, 3/0.7197/0.7996,
+  2/0.7288/0.7581, 1/0.8836/0.9046}
+  {\edef\tmp{\noexpand\draw[black!25, line width=1.2pt] (axis cs:\lo,\y) -- (axis cs:\hi,\y);}\tmp}
+\addplot[only marks, mark=o, mark size=1.8pt, draw=orange!80!black] coordinates
+  {(0.7389,6) (0.6970,5) (0.7214,4) (0.7197,3) (0.7288,2) (0.8836,1)};
+\addplot[only marks, mark=square*, mark size=1.5pt, draw=black!60, fill=black!30] coordinates
+  {(0.7699,6) (0.7589,5) (0.7920,4) (0.7876,3) (0.7351,2) (0.9046,1)};
+\addplot[only marks, mark=*, mark size=1.8pt, draw=violet!80!black, fill=violet!60] coordinates
+  {(0.7980,6) (0.7776,5) (0.7937,4) (0.7996,3) (0.7581,2) (0.8954,1)};
+\legend{best single tool, concatenation, 2CBOM merge}
+\end{axis}
+\end{tikzpicture}
+\caption{Score per case of the best single tool (the LLM in the five program cases, CBOM-Lens in
+Artifacts), the concatenation and the 2CBOM merge.}\label{fig:percase}
+\end{figure}
+
+\emph{Calibration.} The three calibrations score identically. Of 87 conflicts, 35 (security levels
+and OIDs) go to the knowledge base and 52 to tool precedence, 34 of them on the primitive a tool
+asserts. Held-out priors decide 36 conflicts by benchmark preference, 17 of them from the coarsest
+categories (asset type alone, or global), and change ten values, nine of them primitives. On the 24
+primitive conflicts with one ground-truth value they choose right 17 times, packaged trust and
+in-sample priors 21 times: priors borrowed from coarse categories can do worse than equal trust,
+which is why each conflict record keeps the category used. No score moves, because the projection
+reports the primitive derived from the canonical identity, which outranks every tool.
+
+\emph{Determinism and assessment.} In every case, a duplicated input and all input orders (24 to
+720), or 1{,}000 sampled orders of the seven-input cases' 5{,}040, yield one digest; a merge takes
+0.3--1.7\,s (1{,}623--3{,}096 rule firings). An all-in-one merge of the 35 CBOMs on two machines gives
+identical projections (617 components) but different digests, as the lineage records input paths.
+The 667 fused assets are 311 quantum-safe, 167 quantum-vulnerable, 51 classically weak and 138
+unknown; no merge is strict-conformant, chiefly through unknown assessments (C03, 138), unresolved
+names (C01, 32) and missing parameter sets (C10, 25).
+
+% =====================================================================================
+\section{Why Recall Stays below \texorpdfstring{80\,\%}{80\%}, and Other Limitations}\label{sec:limits}
+% =====================================================================================
+CBOMFuse fuses and measures; it does not detect. Its recall decomposes exactly as
+$R_{\mathrm{fused}} = R_{\cup} - \lambda + \gamma$, where $R_{\cup}$ is the recall of the union of
+its inputs, $\lambda$ the share of assets some tool found that fusion loses and $\gamma$ the share
+fusion adds that no tool was credited with. With $R_{\cup}=0.756$, $\lambda=0.006$ (3 assets) and
+$\gamma=0.012$ (6) this is the measured 0.762 (Fig.~\ref{fig:ceiling}): fusion keeps what generators
+report.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar stacked, width=0.88\columnwidth, height=3.9cm, bar width=5.6pt,
+  xmin=0, xmax=300, enlarge y limits=0.12,
+  symbolic y coords={Related material,Implicit algorithms,Protocols,Libraries,Certificates,Algorithms},
+  ytick=data, yticklabel style={font=\scriptsize}, xticklabel style={font=\scriptsize},
+  xlabel={ground-truth assets in the six cases ($n=508$)}, xlabel style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.97,0.5)}, anchor=east, draw=black!25, fill=white,
+    legend columns=1, row sep=-1.5pt, inner sep=1.2pt},
+  legend cell align=left, axis line style={black!60}, tick style={black!60}]
+\addplot[fill=teal!55, draw=teal!80!black] coordinates
+  {(175,Related material) (2,Implicit algorithms) (6,Protocols) (19,Libraries) (15,Certificates) (164,Algorithms)};
+\addplot[fill=blue!35, draw=blue!70!black] coordinates
+  {(0,Related material) (3,Implicit algorithms) (0,Protocols) (0,Libraries) (0,Certificates) (3,Algorithms)};
+\addplot[fill=orange!75, draw=orange!80!black] coordinates
+  {(3,Related material) (0,Implicit algorithms) (0,Protocols) (0,Libraries) (0,Certificates) (0,Algorithms)};
+\addplot[fill=black!18, draw=black!45] coordinates
+  {(95,Related material) (11,Implicit algorithms) (0,Protocols) (4,Libraries) (0,Certificates) (8,Algorithms)};
+\legend{in the 2CBOM merge, added by fusion, reported by a tool but lost in fusion, reported by no tool}
+\node[font=\tiny, anchor=west] at (axis cs:273,Related material) {273};
+\node[font=\tiny, anchor=west] at (axis cs:16,Implicit algorithms) {16};
+\node[font=\tiny, anchor=west] at (axis cs:6,Protocols) {6};
+\node[font=\tiny, anchor=west] at (axis cs:23,Libraries) {23};
+\node[font=\tiny, anchor=west] at (axis cs:15,Certificates) {15};
+\node[font=\tiny, anchor=west] at (axis cs:175,Algorithms) {175};
+\end{axis}
+\end{tikzpicture}
+\caption{Where recall is lost: of 508 assets, the merge contains 387 (six added by fusion), three
+were reported by a tool but lost in fusion, and 118 were neither reported nor derived, 95 of them
+key material.}\label{fig:ceiling}
+\end{figure}
+
+\emph{Generators miss material produced at run time} ($R_\cup$). Of the 118 assets that neither a
+tool nor fusion recovered, 95 are key material, 77 of them produced at run time by key generation,
+derivation, agreement or encapsulation, such as the private key that \texttt{RSA.Create(3072)}
+returns. The LLM finds 78\,\% of the material written as literals but only 48\,\% of the produced
+material, the values a data-flow analysis would have to follow. Also missed are 11 implicit
+algorithms, 8 explicit ones (half of them DRBGs) and 4 libraries.
+
+\emph{What It Would Take to Achieve 80\,\% Recall or Higher.} For example, at 99\,\% recall at most five assets may be missed. A loss-free
+fusion of these seven tools would stop at 76.8\,\%, and adding every missed algorithm, certificate,
+protocol and library would give 81.3\,\%: high recall needs generators that follow keys, nonces and
+salts from creation to every use.
+
+\emph{Identity is only as good as its basis} ($\lambda$). Without a fingerprint or identifier, key
+material is identified by type, file, size and algorithm, which CycloneDX names only through
+\texttt{algorithmRef}. The weakness exists in two forms. First, 324 material identities still rest on
+a file rather than a fingerprint (flagged by C15), so a key that moves changes identity. Second,
+identities of different bases meet only when they agree exactly: CBOM-Lens identifies the ten
+certificates of Artifacts by fingerprint and full names, CBOMkit-theia by common names alone, and
+the LLM and CryptoScan by file, so they become 26 assets. The evaluator then scores file-identified
+duplicates with poorer attributes, and the merge trails the concatenation in Artifacts (0.895 vs.\
+0.905). The grammar has blind spots too: it reads CBOMkit's \texttt{RSA-PKCS1-1.5} as parameter set
+15 (Fig.~\ref{fig:example}), which \repo{orch}'s separate lexicon parses correctly, so the two
+components can disagree about an identity.
+
+\emph{The canonical model is not the corpus' model} ($\varphi$). Fed the reference CBOM, the merge
+misses 11 assets ($\varphi=0.978$): MGF1 and a SHA-256-based DRBG, families the lexicon lacks, are
+absorbed into SHA-256, and a generic ``platform CSPRNG'' stays unresolved. Correctness drops to
+0.930 where the knowledge base overrides the corpus' judgments, e.g.\ on HMAC-SHA256's strength
+(128 against 256 bits). Such choices are data (P3) that a ground truth need not share.
+
+\emph{Threats to validity.} The corpus is synthetic, one program in five languages plus artifact
+files, so priors learned on it may not transfer to real code bases, and scores depend on the
+matching rules~\cite{nather2026}. The results describe one run; the LLM's answers repeat on one
+machine (fixed seed, cached answers) but may change with model, quantization or hardware. Finally,
+the knowledge base (2026.10.1) encodes the strength-dependent schedule of the 2024 draft of
+IR~8547, whereas the final report deprecates every quantum-vulnerable public-key algorithm after
+2030~\cite{moody2026}; that rule must be updated before compliance use.
+
+% =====================================================================================
+\section{Conclusion}\label{sec:conclusion}
+% =====================================================================================
+The three studies show that CBOM generators disagree and that scores depend on counting, but none
+turns disagreeing CBOMs into one checkable inventory. CBOMFuse does, with three components that
+build on each other: a ground truth constructed from annotated templates, so that every occurrence
+of every asset is known; a measurement pipeline that turns generator behaviour into versioned,
+per-category priors; and a canonical, rule-based fusion that records why each value won. With seven
+generators, fusion recalls 76.2\,\%, more than any tool and than all of them together, with far
+more complete attributes. Recall stays below 80\,\% because most of the rest is key material produced at run time. Future work on CBOMFuse will extend it in four directions. The first is data-flow detection of key material. Today's generators mostly find algorithm and library usage, so tracing how keys are generated, derived, stored and passed between components would let the tool report the cryptographic assets that code actually handles. The second is identity reconciliation. The same asset can appear in different generators' outputs under a fingerprint, a name or a location, and CBOMFuse should resolve these into one entity instead of reporting duplicates or missing that they are the same asset. The third is a set of closure rules for implicit assets. These are assets that no scanner reports directly but that follow from the ones already found, such as the primitives a protocol suite brings with it or the dependencies a library pulls in. The fourth is evaluation on real code bases. That would show how well detection, reconciliation and closure hold up outside controlled benchmarks, where build systems, third-party dependencies and code style vary widely.
+% =====================================================================================
+\balance
+\begin{thebibliography}{11}
+\bibitem{joseph2022}
+D.~Joseph, R.~Misoczki, M.~Manzano, et al., ``Transitioning organizations to post-quantum
+cryptography,'' \emph{Nature}, vol.~605, no.~7909, pp.~237--243, 2022, \doi{10.1038/s41586-022-04623-2}.
+
+\bibitem{moody2026}
+D.~Moody, R.~Perlner, A.~Regenscheid, A.~Robinson, and D.~Cooper, ``Transition to post-quantum
+cryptography standards,'' National Institute of Standards and Technology, NIST IR 8547, Oct.~2026,
+\doi{10.6028/NIST.IR.8547}.
+
+\bibitem{bogli2026}
+R.~Bögli, J.~Spieler, and T.~Kehrer, ``BF-CBOM: Uncovering cryptographic assets through comparative
+CBOM analysis at scale,'' in \emph{Proc. 34th IEEE/ACM Int. Conf. on Program Comprehension
+(ICPC~'26)}. ACM, 2026, pp.~463--467, \doi{10.1145/3794763.3794831}.
+
+\bibitem{olewinski2027}
+A.~Olewinski, T.~Sandler, and P.~Ebinger, ``An empirical analysis of open-source tools for
+cryptographic asset discovery for PQC readiness assessment,'' in \emph{ARES 2026 Workshops},
+Z.~Afzal et al., Eds., LNCS, vol.~16902. Cham: Springer, 2027, pp.~342--360,
+\doi{10.1007/978-3-032-35586-7_19}.
+
+\bibitem{nather2026}
+C.~Näther and E.~Hirsch, ``Hidden ciphers and where to find them: Static discovery and assessment
+of cryptographic assets in software,'' arXiv:2608.04857, 2026.
+
+\bibitem{cbomkitaction}
+Post-Quantum Cryptography Alliance. \emph{CBOMkit-action}. (Version 2.3.0). Accessed: Nov.~26, 2026.
+[Online]. Available: \url{https://github.com/cbomkit/cbomkit-action}
+
+\bibitem{cbomkittheia}
+Post-Quantum Cryptography Alliance. \emph{CBOMkit-theia}. (Version 1.1.2). Accessed: Nov.~26, 2026.
+[Online]. Available: \url{https://github.com/cbomkit/cbomkit-theia}
+
+\bibitem{cdxgen}
+OWASP Foundation. \emph{cdxgen}. (Version 13.2.0). Accessed: Nov.~26, 2026. [Online]. Available:
+\url{https://github.com/cdxgen/cdxgen}
+
+\bibitem{cryptobomforge}
+Santander Security Research. \emph{cryptobom-forge}. (Version 1.1.0). Accessed: Nov.~26, 2026.
+[Online]. Available:\newline \url{https://github.com/Santandersecurityresearch/cryptobom-forge}
+
+\bibitem{cryptoscan}
+CyberSecurity NonProfit. \emph{CryptoScan}. (Version 1.5.0). Accessed: Nov.~26, 2026. [Online].
+Available: \url{https://github.com/csnp/cryptoscan}
+
+\bibitem{cbomlens}
+OmniTrust. \emph{CBOM-Lens}. (Version 1.1.1). Accessed: Nov.~26, 2026. [Online]. Available:
+\url{https://github.com/OmniTrustILM/cbom-lens}
+\end{thebibliography}
+
+\end{document}
